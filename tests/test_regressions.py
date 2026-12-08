@@ -26,19 +26,53 @@ ALT_WEDGED_ICON = "if(Z===0)return null;if(U>=50)return null}/*ccwa-context-icon
 UNOWNED_BARE101_ICON = "if(U>=101)return null}"
 
 
+# Variables a developer's shell (or a running Claude Code session) may carry that
+# would change launcher behavior. run() drops them so every test starts clean;
+# tests that need one set it explicitly.
+SCRUBBED_ENV = (
+    "CLAUDE_CODE_PROCESS_WRAPPER",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_REAL_BIN",
+    "CC_NODE_BIN",
+    "CCWA_HOPS",
+    "CCWA_MANAGED_SETTINGS",
+    "XDG_CACHE_HOME",
+    "LOCALAPPDATA",
+)
+
+
 def run(cmd, *, env=None, cwd=REPO, timeout=10):
-    merged_env = os.environ.copy()
+    """Run a launcher hermetically.
+
+    Inherited CC_* toggles and the variables above are dropped, and unless the
+    test sets HOME itself, HOME (and USERPROFILE) point at a fresh empty
+    directory. Without this a launcher run would reconcile the developer's real
+    VS Code extensions and read their real Claude Code settings.
+    """
+    merged_env = {
+        k: v for k, v in os.environ.items() if not k.startswith("CC_") and k not in SCRUBBED_ENV
+    }
+    tmp_home = None
+    if not env or "HOME" not in env:
+        tmp_home = tempfile.mkdtemp(prefix="ccwa-test-home-")
+        merged_env["HOME"] = tmp_home
+        merged_env["USERPROFILE"] = tmp_home
     if env:
         merged_env.update(env)
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        env=merged_env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-    )
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=merged_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    finally:
+        if tmp_home is not None:
+            shutil.rmtree(tmp_home, ignore_errors=True)
 
 
 def make_fake_claude(directory):
