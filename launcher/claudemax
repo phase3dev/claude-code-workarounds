@@ -38,9 +38,12 @@
 #                                        ("/path/to/claudemax --launcher"): exec <bin>
 #                                        with its arguments unchanged; only the
 #                                        environment customizations below apply
-#   claudemax --reconcile                apply/undo the bundle patches and exit, for a
+#   claudemax --reconcile [path...]      apply/undo the bundle patches and exit, for a
 #                                        SessionStart hook; never writes to stdout
-#   claudemax --status                   report what each installed build needs
+#   claudemax --status [path...]         report what each installed build needs
+#   (path: an extensions folder, an extension, its webview folder, or a binary
+#   inside it - for VS Code installs outside ~/.vscode*/extensions; the
+#   VSCODE_EXTENSIONS folder is also scanned when that variable is set)
 #
 # Toggles (environment; defaults in parentheses):
 #   CC_WORKAROUNDS=0           master switch: disable every fix, revert our patches (1)
@@ -1323,35 +1326,59 @@ _cc_reconcile_dir() {  # $1 = webview dir
   return 0
 }
 
-# Webview dirs to reconcile: the extension that owns $1 (walk up from the binary
-# to a dir named anthropic.claude-code-*), then every install under this user's
-# VS Code dirs (terminal launches, or a standalone CLI binary).
-_cc_webview_dirs() {  # $1 = seed path (may be empty)
-  local d extdir="" f
-  if [ -n "${1:-}" ]; then
-    d="$(dirname "$1" 2>/dev/null || echo "")"
-    while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
-      case "${d##*/}" in anthropic.claude-code-*) extdir="$d"; break ;; esac
-      d="$(dirname "$d" 2>/dev/null || echo "")"
+# Webview dirs for one seed path: a binary inside an extension (walk up to the
+# dir named anthropic.claude-code-*), an extension root, its webview dir, or an
+# extensions dir holding anthropic.claude-code-* folders.
+_cc_seed_webviews() {  # $1 = seed path
+  local s="${1%/}" d f
+  [ -n "$s" ] || return 0
+  if [ -d "$s" ]; then
+    case "$s" in
+      */webview) if [ -f "$s/index.js" ]; then printf '%s\n' "$s"; fi; return 0 ;;
+    esac
+    if [ -d "$s/webview" ]; then printf '%s\n' "$s/webview"; return 0; fi
+    for f in "$s"/anthropic.claude-code-*/webview; do
+      if [ -d "$f" ]; then printf '%s\n' "$f"; fi
     done
+    return 0
   fi
-  if [ -n "$extdir" ] && [ -d "$extdir/webview" ]; then printf '%s\n' "$extdir/webview"; fi
-  for f in \
-    "$HOME"/.vscode/extensions/anthropic.claude-code-*/webview \
-    "$HOME"/.vscode-insiders/extensions/anthropic.claude-code-*/webview \
-    "$HOME"/.vscode-server/extensions/anthropic.claude-code-*/webview \
-    "$HOME"/.vscode-server-insiders/extensions/anthropic.claude-code-*/webview; do
-    if [ -d "$f" ] && [ "$f" != "$extdir/webview" ]; then printf '%s\n' "$f"; fi
+  d="$(dirname "$s" 2>/dev/null || echo "")"
+  while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
+    case "${d##*/}" in
+      anthropic.claude-code-*)
+        if [ -d "$d/webview" ]; then printf '%s\n' "$d/webview"; fi
+        return 0
+        ;;
+    esac
+    d="$(dirname "$d" 2>/dev/null || echo "")"
   done
 }
 
-_cc_reconcile() {  # $1 = seed path (may be empty)
+# Webview dirs to reconcile, deduplicated: the seeds first (the extension that
+# owns the binary being launched, or paths given to --reconcile / --status), then
+# every install under this user's VS Code dirs and $VSCODE_EXTENSIONS.
+_cc_webview_dirs() {  # $@ = seed paths (may be empty)
+  local s f
+  {
+    for s in "$@"; do _cc_seed_webviews "$s"; done
+    for f in \
+      "$HOME"/.vscode/extensions/anthropic.claude-code-*/webview \
+      "$HOME"/.vscode-insiders/extensions/anthropic.claude-code-*/webview \
+      "$HOME"/.vscode-server/extensions/anthropic.claude-code-*/webview \
+      "$HOME"/.vscode-server-insiders/extensions/anthropic.claude-code-*/webview; do
+      if [ -d "$f" ]; then printf '%s\n' "$f"; fi
+    done
+    if [ -n "${VSCODE_EXTENSIONS:-}" ]; then _cc_seed_webviews "$VSCODE_EXTENSIONS"; fi
+  } | awk 'NF && !seen[$0]++'
+}
+
+_cc_reconcile() {  # $@ = seed paths (may be empty)
   [ "$CC_RECONCILE" != "0" ] || return 0   # emergency bypass: touch nothing
   local d
   while IFS= read -r d; do
     [ -n "$d" ] && _cc_reconcile_dir "$d"
   done <<EOF
-$(_cc_webview_dirs "${1:-}")
+$(_cc_webview_dirs "$@")
 EOF
 }
 
@@ -1421,9 +1448,11 @@ _cc_status() {
     printf '  context icon: %s\n' "$(_cc_status_context_icon "$d/index.js")"
     printf '  markdown copy: %s\n' "$(_cc_status_md_copy "$d")"
   done <<EOF
-$(_cc_webview_dirs "${CLAUDE_CODE_EXECPATH:-}")
+$(_cc_webview_dirs "${CLAUDE_CODE_EXECPATH:-}" "$@")
 EOF
-  if [ "$any" = no ]; then printf '\nNo Claude Code extension found under %s.\n' "$HOME"; fi
+  if [ "$any" = no ]; then
+    printf '\nNo Claude Code extension found under %s. For an install elsewhere, pass its extensions folder: claudemax --status <folder>\n' "$HOME"
+  fi
   return 0
 }
 
@@ -1431,14 +1460,15 @@ EOF
 
 case "$CCWA_MODE" in
   status)
-    _cc_status
+    _cc_status "$@"
     exit 0
     ;;
   reconcile)
     # For a SessionStart hook: stdout would become model context, so print nothing
-    # there. Inside a session, CLAUDE_CODE_EXECPATH names the running binary, which
-    # points at the extension that owns this session.
-    _cc_reconcile "${CLAUDE_CODE_EXECPATH:-}" > /dev/null || true
+    # there. Claude Code's Bash tool (not its hooks) exports CLAUDE_CODE_EXECPATH,
+    # the running binary; paths given on the command line cover installs outside
+    # the default VS Code dirs.
+    _cc_reconcile "${CLAUDE_CODE_EXECPATH:-}" "$@" > /dev/null || true
     exit 0
     ;;
 esac

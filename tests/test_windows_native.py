@@ -69,6 +69,15 @@ class WindowsNativeSmokeTests(unittest.TestCase):
         self.assertIn(LEGACY_MARKED, (webview / "index.js").read_text(encoding="utf-8"))
         self.assertTrue(any((self.local / "claudemax" / "stamps").iterdir()))
 
+    def test_reconcile_accepts_a_custom_extensions_folder(self):
+        base = self.td / "shared" / "extensions"
+        webview = base / "anthropic.claude-code-1.0.0-win32-x64" / "webview"
+        webview.mkdir(parents=True)
+        (webview / "index.js").write_text(LEGACY_BUNDLE, encoding="utf-8")
+        res = self.launch("--reconcile", base)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(LEGACY_MARKED, (webview / "index.js").read_text(encoding="utf-8"))
+
     def test_status_notes_that_the_cli_ignores_process_wrapper(self):
         res = self.launch("--status")
         self.assertEqual(res.returncode, 0, res.stderr)

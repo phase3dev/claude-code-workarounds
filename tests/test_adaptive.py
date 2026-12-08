@@ -329,6 +329,56 @@ class AdaptiveMixin:
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(LEGACY_MARKED, idx.read_text(encoding="utf-8"))
 
+    def _custom_extensions(self):
+        """Two installs in an extensions folder outside HOME (like VS Code started
+        with --extensions-dir)."""
+        base = self.td / "custom-exts"
+        idx = []
+        for name in ("anthropic.claude-code-5.0.0", "anthropic.claude-code-5.0.1"):
+            (base / name / "webview").mkdir(parents=True)
+            p = base / name / "webview" / "index.js"
+            p.write_text(LEGACY_BUNDLE, encoding="utf-8")
+            idx.append(p)
+        return base, idx
+
+    def test_reconcile_accepts_an_extensions_folder(self):
+        base, idx = self._custom_extensions()
+        res = self.go(["--reconcile", base])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, "")
+        for p in idx:
+            self.assertIn(LEGACY_MARKED, p.read_text(encoding="utf-8"))
+
+    def test_reconcile_accepts_an_extension_root_a_webview_dir_and_a_binary(self):
+        base, idx = self._custom_extensions()
+        binary = base / "anthropic.claude-code-5.0.1" / "resources" / "native-binary" / "claude"
+        for seed, target in ((base / "anthropic.claude-code-5.0.0", idx[0]), (binary, idx[1])):
+            with self.subTest(seed=seed.name):
+                res = self.go(["--reconcile", seed])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(LEGACY_MARKED, target.read_text(encoding="utf-8"))
+        webview = self.td / "lone" / "anthropic.claude-code-6.0.0" / "webview"
+        webview.mkdir(parents=True)
+        (webview / "index.js").write_text(LEGACY_BUNDLE, encoding="utf-8")
+        res = self.go(["--reconcile", webview])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(LEGACY_MARKED, (webview / "index.js").read_text(encoding="utf-8"))
+
+    def test_vscode_extensions_variable_is_scanned(self):
+        base, idx = self._custom_extensions()
+        res = self.go(["--reconcile"], VSCODE_EXTENSIONS=str(base))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for p in idx:
+            self.assertIn(LEGACY_MARKED, p.read_text(encoding="utf-8"))
+
+    def test_status_accepts_a_folder_and_hints_when_nothing_is_found(self):
+        res = self.go(["--status"])
+        self.assertIn("pass its extensions folder", res.stdout)
+        base, _ = self._custom_extensions()
+        res = self.go(["--status", base])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.count("legacy hard-coded threshold"), 2)
+
     def test_status_reports_each_extension_without_changing_anything(self):
         native = make_ext(self.home, NATIVE_BUNDLE, name="anthropic.claude-code-a")
         legacy = make_ext(self.home, LEGACY_BUNDLE, name="anthropic.claude-code-b")

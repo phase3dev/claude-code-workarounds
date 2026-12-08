@@ -47,11 +47,15 @@
 //                                            ignores its processWrapper setting
 //                                            on Windows; the mode exists for
 //                                            parity and manual use.)
-//   claudemax.exe --reconcile                apply/undo the bundle patches and
+//   claudemax.exe --reconcile [path...]      apply/undo the bundle patches and
 //                                            exit, for a SessionStart hook;
 //                                            never writes to stdout
-//   claudemax.exe --status                   report what each installed build
+//   claudemax.exe --status [path...]         report what each installed build
 //                                            needs
+//   (path: an extensions folder, an extension, its webview folder, or a binary
+//   inside it - for VS Code installs outside %USERPROFILE%\.vscode*\extensions,
+//   e.g. one started with --extensions-dir; the VSCODE_EXTENSIONS folder is also
+//   scanned when that variable is set)
 //
 // Toggles (environment; defaults in parentheses):
 //   CC_WORKAROUNDS=0          master switch: disable every fix, revert patches (1)
@@ -877,14 +881,52 @@ function extensionRootFromBinary(binPath) {
   return null;
 }
 
-// Webview dirs to reconcile: the extension that owns `seed`, then every install
-// under this user's VS Code extension dirs.
-function webviewDirs(seed) {
-  const dirs = [];
-  if (seed) {
-    const root = extensionRootFromBinary(seed);
-    if (root && fs.existsSync(path.join(root, "webview"))) dirs.push(path.join(root, "webview"));
+function isDir(p) {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch (_) {
+    return false;
   }
+}
+
+// The anthropic.claude-code-* webview dirs directly inside an extensions dir.
+function extensionsIn(base) {
+  let entries;
+  try {
+    entries = fs.readdirSync(base);
+  } catch (_) {
+    return []; // dir doesn't exist
+  }
+  return entries
+    .sort()
+    .filter((name) => /^anthropic\.claude-code-/i.test(name))
+    .map((name) => path.join(base, name, "webview"))
+    .filter(isDir);
+}
+
+// Webview dirs for one seed path: a binary inside an extension (walk up to the
+// dir named anthropic.claude-code-*), an extension root, its webview dir, or an
+// extensions dir holding anthropic.claude-code-* folders.
+function seedWebviews(seed) {
+  const s = path.resolve(seed);
+  if (isDir(s)) {
+    if (path.basename(s).toLowerCase() === "webview") return fs.existsSync(path.join(s, "index.js")) ? [s] : [];
+    if (isDir(path.join(s, "webview"))) return [path.join(s, "webview")];
+    return extensionsIn(s);
+  }
+  const root = extensionRootFromBinary(s);
+  return root && isDir(path.join(root, "webview")) ? [path.join(root, "webview")] : [];
+}
+
+// Webview dirs to reconcile, deduplicated: the seeds first (the extension that
+// owns the binary being launched, or paths given to --reconcile / --status),
+// then every install under this user's VS Code dirs and %VSCODE_EXTENSIONS%.
+function webviewDirs(seeds) {
+  const dirs = [];
+  const add = (d) => {
+    if (!dirs.includes(d)) dirs.push(d);
+  };
+  for (const seed of seeds) if (seed) seedWebviews(seed).forEach(add);
   const home = homeDir();
   for (const base of [
     path.join(home, ".vscode", "extensions"),
@@ -892,24 +934,15 @@ function webviewDirs(seed) {
     path.join(home, ".vscode-server", "extensions"),
     path.join(home, ".vscode-server-insiders", "extensions"),
   ]) {
-    let entries;
-    try {
-      entries = fs.readdirSync(base);
-    } catch (_) {
-      continue; // dir doesn't exist
-    }
-    for (const name of entries.sort()) {
-      if (!/^anthropic\.claude-code-/i.test(name)) continue;
-      const d = path.join(base, name, "webview");
-      if (fs.existsSync(d) && !dirs.includes(d)) dirs.push(d);
-    }
+    extensionsIn(base).forEach(add);
   }
+  if (process.env.VSCODE_EXTENSIONS) seedWebviews(process.env.VSCODE_EXTENSIONS).forEach(add);
   return dirs;
 }
 
-function reconcile(seed) {
+function reconcile(seeds) {
   if (RECONCILE === "0") return; // emergency bypass: touch nothing
-  for (const d of webviewDirs(seed)) reconcileDir(d);
+  for (const d of webviewDirs(seeds)) reconcileDir(d);
 }
 
 // --- Status ------------------------------------------------------------------------
@@ -985,13 +1018,18 @@ function status() {
       (isWin ? " (the CLI ignores this setting on Windows)" : "")
   );
   lines.push(`CLAUDE_CODE_PROCESS_WRAPPER (this environment): ${process.env.CLAUDE_CODE_PROCESS_WRAPPER || "not set"}`);
-  const dirs = webviewDirs(process.env.CLAUDE_CODE_EXECPATH || null);
+  const dirs = webviewDirs([process.env.CLAUDE_CODE_EXECPATH, ...argv]);
   for (const d of dirs) {
     lines.push("", path.dirname(d));
     lines.push(`  context icon: ${statusContextIcon(path.join(d, "index.js"))}`);
     lines.push(`  markdown copy: ${statusMdCopy(d)}`);
   }
-  if (!dirs.length) lines.push("", `No Claude Code extension found under ${homeDir()}.`);
+  if (!dirs.length) {
+    lines.push(
+      "",
+      `No Claude Code extension found under ${homeDir()}. For an install elsewhere, pass its extensions folder: claudemax --status <folder>`
+    );
+  }
   process.stdout.write(lines.join("\n") + "\n");
 }
 
@@ -1002,9 +1040,10 @@ if (mode === "status") {
 }
 if (mode === "reconcile") {
   // For a SessionStart hook: stdout would become model context, so nothing is
-  // printed there. Inside a session, CLAUDE_CODE_EXECPATH names the running
-  // binary, which points at the extension that owns this session.
-  reconcile(process.env.CLAUDE_CODE_EXECPATH || null);
+  // printed there. Claude Code's Bash tool (not its hooks) exports
+  // CLAUDE_CODE_EXECPATH, the running binary; paths given on the command line
+  // cover installs outside the default VS Code dirs.
+  reconcile([process.env.CLAUDE_CODE_EXECPATH, ...argv]);
   process.exit(0);
 }
 
@@ -1014,7 +1053,7 @@ atisOptout();
 // binary the wrapper was handed (wrapperBin) when there is one, else from the
 // resolved claude, so an extension outside the HOME scan is still reached.
 if (!transparent || (mode === "launcher" && LAUNCHER_RECONCILE !== "0")) {
-  reconcile(wrapperBin || claude);
+  reconcile([wrapperBin || claude]);
 }
 
 const invocation = resolveClaudeInvocation(claude, args);
