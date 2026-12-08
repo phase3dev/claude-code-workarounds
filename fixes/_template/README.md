@@ -16,8 +16,11 @@
 
 ## Maintenance Contract
 
-- Anchors / selectors: <exact stable string(s) or class prefixes this fix keys off>
-- Ownership marker: <the sentinel/marker this fix's apply embeds, e.g. `/* cc-<name> v1 */`>
-- Failure mode if an anchor moves: <what happens - must fail safe / no-op, never corrupt>
-- Launcher registry entry: <feature id, the file(s) it touches, apply/undo summary>
-- Test fixture: <the test(s) in tests/ that cover this fix>
+* Native detection: <how the fix recognizes that Claude Code already provides
+  this natively, so it steps aside; check the code or the launch arguments,
+  never a version number>
+* Anchors / selectors: <exact stable string(s) or class prefixes this fix keys off>
+* Ownership marker: <the sentinel/marker this fix's apply embeds, e.g. `/* cc-<name> v1 */`>
+* Failure mode if an anchor moves: <what happens - must fail safe / no-op, never corrupt; warn once, not every launch>
+* Launcher registry entry: <feature id, the file(s) it touches, apply/undo summary>
+* Test fixture: <the test(s) in tests/ that cover this fix, including a native-build fixture>

@@ -46,6 +46,7 @@ jobs:
           tests/test_regressions.py tests/test_reconcile.py
           tests/test_md_export.py tests/test_md_converter.py tests/test_md_inject.py
           tests/test_md_patcher.py tests/test_gen_embeds.py
+          tests/test_adaptive.py tests/test_windows_native.py
 
       - name: Embed drift check
         # The launcher + standalone patcher carry a generated copy of the md-copy
@@ -56,3 +57,26 @@ jobs:
 
       - name: Regression tests
         run: python3 -m unittest discover -s tests -v
+
+  windows:
+    # The Windows launcher on a real win32 host: .cmd/.exe recognition, Windows
+    # paths, and the %LOCALAPPDATA% stamp cache (tests/test_windows_native.py).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Node syntax check (node --check)
+        run: node --check launcher/claudemax.win.js
+
+      - name: Windows smoke tests
+        run: python -m unittest discover -s tests -p "test_windows_native.py" -v

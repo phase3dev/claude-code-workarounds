@@ -4,6 +4,8 @@
  * copy actually succeeds (no text label, no menu). Additive and read-only w.r.t.
  * app state; keyed on stable CSS-module class prefixes, so it fails safe (controls
  * simply do not appear) if a prefix moves.
+ * Payload rev 2 (2026-12): on assistant replies that already carry Claude Code's
+ * native per-message copy button (extension 2.1.339+), no extra control is added.
  * Exposes its pure functions for node unit tests; boot()s only in a real webview. */
 /* Leading ';' so that, appended after the bundle, this IIFE can never be parsed as
  * a call on the bundle's final expression if it lacks a trailing semicolon (ASI
@@ -25,6 +27,14 @@
   // (already aggregates all blocks; sanitizeClone is the correctness gate).
   var ASSISTANT_CONTENT = "";
   var FEEDBACK_MS = 2000; // how long the checkmark shows after a successful copy
+  // Assistant replies: "auto" defers to Claude Code's native per-message copy button
+  // when the reply already has one; "always" adds ours regardless. The installer
+  // (launcher / add-md-copy.py) rewrites this exact line for "always".
+  var ASSISTANT_MODE = "auto";
+  // Native per-message copy controls (2.1.339+: "Copy response" / "Copy message" in
+  // the reply's action row). Any match inside an assistant bubble counts.
+  var NATIVE_COPY = '[data-message-actions] button, [data-answer-actions] button, ' +
+    '[class*="copyResponseButton_"], button[aria-label^="Copy response"], button[aria-label^="Copy message"]';
 
   // ---- HTML -> Markdown (DOM walk) -------------------------------------------
   // Uses only: nodeType, tagName, childNodes, textContent, getAttribute, className.
@@ -260,7 +270,8 @@
   } else if (typeof module !== "undefined" && module.exports) {
     module.exports = { htmlToMarkdown: htmlToMarkdown, sanitizeClone: sanitizeClone,
                        classifyBubble: classifyBubble, conversationToMarkdown: conversationToMarkdown,
-                       hasCopyableContent: hasCopyableContent, copyText: copyText };
+                       hasCopyableContent: hasCopyableContent, copyText: copyText,
+                       hasNativeCopy: hasNativeCopy, wantsControl: wantsControl };
   }
 
   // ---- live-webview wiring (runs only when a document exists) ----------------
@@ -385,6 +396,18 @@
     return wrap;
   }
 
+  // True when the bubble already carries a native per-message copy button.
+  function hasNativeCopy(bubble) {
+    try { return !!(bubble && bubble.querySelector && bubble.querySelector(NATIVE_COPY)); } catch (_) { return false; }
+  }
+
+  // Whether this bubble should carry our control: it has copyable content, and it is
+  // not an assistant reply whose native copy button already covers it (auto mode).
+  function wantsControl(bubble, role) {
+    if (role === "assistant" && ASSISTANT_MODE !== "always" && hasNativeCopy(bubble)) return false;
+    return hasCopyableContent(contentNodeOf(bubble, role), role);
+  }
+
   function decorate(bubble) {
     try {
       var role = classifyBubble(bubble);
@@ -392,9 +415,10 @@
       // Idempotent: keep exactly one control. A React re-render of the bubble can
       // leave a stale control behind or transiently defeat an "already decorated"
       // guard, which is what produced duplicate rows of buttons; prune any extras
-      // every sweep and only add one when none remain.
+      // every sweep and only add one when none remain. A bubble that no longer
+      // wants a control (no content, or the native button appeared) loses ours.
       var existing = bubble.querySelectorAll ? bubble.querySelectorAll("." + CONTROL_PREFIX) : null;
-      if (!hasCopyableContent(contentNodeOf(bubble, role), role)) {
+      if (!wantsControl(bubble, role)) {
         if (existing && existing.length) {
           for (var j = existing.length - 1; j >= 0; j--) {
             if (existing[j] && existing[j].parentNode) existing[j].parentNode.removeChild(existing[j]);
