@@ -1,157 +1,182 @@
 #!/usr/bin/env bash
-# claudemax - Claude Code launcher that combines three unofficial fixes:
+# claudemax - Claude Code launcher: native first, with automatic fallbacks.
 #
-#   1. Restores extended-thinking summaries on Opus 4.7 / 4.8, where the
-#      "Thinking" section otherwise renders empty in the VS Code extension and
-#      headless -p/SDK. Done by injecting `--thinking-display summarized` into the
-#      launch args - the one lever that is NOT interactivity-gated. Edits nothing.
-#      2026-07-07: cannot override the server-side experiment that blanks Opus 4.8
-#      summaries (x-cc-atis header); see the README's 2026-07-07 update. The
-#      launcher can apply that update's mitigation - opt in with CC_ATIS_OPTOUT=1
-#      (OFF by default; see the section below and the README for its caveats).
-#   2. Restores the always-visible context-usage icon in the VS Code chat input.
-#      Recent extension builds (2.1.165+) hide that icon until you have used
-#      >50% of the context window; with the 1M window that is ~500k tokens, so it
-#      is effectively never shown. There is no env/CLI lever for this, so (unlike
-#      fix #1) this wrapper idempotently patches the extension's webview bundle on
-#      each launch, flipping the threshold so the icon shows at any usage level.
-#      Because it re-applies every launch, it survives extension updates.
-#   3. Adds a single-click "Copy as Markdown" icon to every message (and a floating
-#      "copy conversation" icon) in the VS Code chat; the icon flips to a checkmark
-#      only when the copy truly lands. Like fix #2 there is no env/CLI lever, so this
-#      wrapper idempotently appends a self-contained block to the webview bundle
-#      (index.js + index.css) each launch; it fails safe (the controls simply do
-#      not appear if the markup moves) and survives extension updates.
+# Claude Code now ships native fixes for most of what this launcher was built to
+# restore. The launcher checks what each installed build can do (by inspecting the
+# code and the launch, not by version numbers) and only steps in where something
+# is missing:
 #
-# This single launcher carries every fix, each independently switchable by an
-# environment variable (all on by default): CC_THINKING_DISPLAY=omitted (fix 1),
-# CC_PATCH_CONTEXT_ICON=0 (fix 2), CC_PATCH_MD_COPY=0 (fix 3). E.g. for thinking
-# summaries only, set CC_PATCH_CONTEXT_ICON=0 AND CC_PATCH_MD_COPY=0.
+#   1. Thinking summaries. Extension 2.1.339+ passes --thinking-display itself when
+#      the Claude Code setting "showThinkingSummaries" is true. When a real run
+#      carries no --thinking-display flag (older extensions, headless -p/SDK runs,
+#      or the setting unset), the launcher appends `--thinking-display summarized`,
+#      unless showThinkingSummaries is explicitly false. Edits nothing.
+#      CC_THINKING_DISPLAY=force ignores the setting (and replaces another value);
+#      CC_THINKING_DISPLAY=omitted never injects.
+#   2. Context-usage icon. Extension 2.1.339+ has the native VS Code setting
+#      claudeCode.contextUsageThreshold (set it to 0 to always show the icon).
+#      Older builds hide the icon below 50% with a hard-coded guard; on those the
+#      launcher patches the webview bundle (CC_PATCH_CONTEXT_ICON=auto, the
+#      default). =force also overrides the native guard so the icon always shows;
+#      =0 never patches.
+#   3. Markdown copy. Native "Copy response" covers assistant replies on 2.1.339+.
+#      The launcher appends a block that adds copy for user messages and a
+#      whole-conversation Markdown copy, and defers to the native button on
+#      assistant replies (CC_MD_COPY_ASSISTANT=always keeps both).
 #
-# NOTE: unlike fix #1, fixes #2 and #3 DO edit the extension's bundled webview
-# files (#2 patches index.js in place; #3 appends a block to index.js + index.css).
-# Those edits are idempotent and ownership-marked, snapshotted once to
-# index.js.bak-cc-workarounds (emergency restore only), written atomically (a
-# failed write leaves the original untouched), best-effort (it never blocks the
-# launch), reconciled per file every launch, and toggle-able with
-# CC_PATCH_CONTEXT_ICON=0 / CC_PATCH_MD_COPY=0 (or CC_WORKAROUNDS=0 / CC_RECONCILE=0).
+# Bundle edits (2 and 3) are idempotent, ownership-marked, reconciled per file,
+# written atomically, snapshotted once to *.bak-cc-workarounds (emergency restore
+# only), best-effort (they never block a launch), and skipped when the bundle has
+# not changed since the last pass (cache: ${XDG_CACHE_HOME:-~/.cache}/claudemax).
 #
-# Use it:
-#   - VS Code (official "Claude Code" extension): set "claudeCode.claudeProcessWrapper"
-#     to the FULL path of this file, then reload the window. In a multi-root
-#     .code-workspace this setting is window-scoped, so put it in the workspace
-#     file's "settings" block (or User settings), not a folder .vscode/settings.json.
-#   - VS Code (third-party "Claude Code Chat"): set "claudeCodeChat.executable.path".
-#   - Terminal: run `claudemax` in place of `claude`.
+# Modes (recognized as the FIRST argument only):
+#   claudemax [claude args...]           terminal use: run the real claude
+#   claudemax <claude-binary> [args...]  process wrapper: VS Code's
+#                                        "claudeCode.claudeProcessWrapper" passes the
+#                                        bundled binary first
+#   claudemax --launcher <bin> [args...] Claude Code CLI "processWrapper" setting
+#                                        ("/path/to/claudemax --launcher"): exec <bin>
+#                                        with its arguments unchanged; only the
+#                                        environment customizations below apply
+#   claudemax --reconcile                apply/undo the bundle patches and exit, for a
+#                                        SessionStart hook; never writes to stdout
+#   claudemax --status                   report what each installed build needs
 #
-# Toggle off (defaults in parentheses):
-#   export CC_THINKING_DISPLAY=omitted      # hide thinking summaries          (summarized)
-#   export CC_PATCH_CONTEXT_ICON=0          # leave the context-usage icon as-is (1)
-#   export CC_PATCH_MD_COPY=0               # no copy controls / webview append (1)
-#   export CC_WORKAROUNDS=0                 # master: disable every fix         (1)
-#   export CC_RECONCILE=0                   # do not touch the webview bundle   (1)
-#   export CC_SCRUB_ROUTING=1               # force the default Anthropic account (0)
-#   export CC_ATIS_OPTOUT=1                 # purge cached x-cc-atis experiment
-#                                           # assignment + essential-traffic-only env (0)
-#
-# The real `claude` must be installed. This wrapper finds it automatically; if it
-# cannot, set CLAUDE_REAL_BIN to the full path of your real claude binary.
+# Toggles (environment; defaults in parentheses):
+#   CC_WORKAROUNDS=0           master switch: disable every fix, revert our patches (1)
+#   CC_RECONCILE=0             do not read or write the webview bundle at all       (1)
+#   CC_THINKING_DISPLAY        summarized | force | omitted                        (summarized)
+#   CC_PATCH_CONTEXT_ICON      auto | force | 0   (1 means auto)                   (auto)
+#   CC_PATCH_MD_COPY=0         no copy controls / webview append                   (1)
+#   CC_MD_COPY_ASSISTANT       auto | always                                       (auto)
+#   CC_LAUNCHER_RECONCILE=1    also reconcile bundles in --launcher mode           (0)
+#   CC_SCRUB_ROUTING=1         force the default Anthropic account                 (0)
+#   CC_ATIS_OPTOUT=1           x-cc-atis experiment opt-out (see the README)       (0)
+#   CLAUDE_REAL_BIN            full path of the real claude, if it is not found
+#                              automatically (ignored in --launcher mode, where the
+#                              CLI names the exact binary to run)
 
 set -euo pipefail
 
-# --- Locate the real claude binary -----------------------------------------
-
+CCWA_VERSION="0.6.0-beta"
 self="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 
-# Process-wrapper convention: the official VS Code extension invokes the wrapper
-# as  <wrapper> <REAL_CLAUDE...> <args...>, passing the real CLI ahead of the
-# args. <REAL_CLAUDE...> is either a single native-binary path (".../claude") or
-# a node interpreter followed by the bundled cli.js (".../node .../cli.js").
-# Peel that off so it is not forwarded as a stray positional argument, and
-# prefer it as the real claude. (Plain "claudemax <args>" use is unaffected:
-# <args> never begins with an existing claude/node binary path.)
-wrapper_bin=""
-if [ "$#" -gt 0 ] \
-  && printf '%s' "$1" | grep -Eqi '/claude(\.exe|\.cmd|\.bat)?$' \
-  && [ -e "$1" ]; then
-  wrapper_bin="$1"
-  shift
-elif [ "$#" -ge 2 ] \
-  && printf '%s' "$1" | grep -Eqi '/node(\.exe)?$' && [ -e "$1" ] \
-  && printf '%s' "$2" | grep -Eqi '\.(c?js|mjs)$' && [ -e "$2" ]; then
-  # node + cli.js: exec node directly and keep cli.js as the first forwarded arg.
-  wrapper_bin="$1"
-  shift
-fi
+# --- Mode --------------------------------------------------------------------
 
-REAL_CLAUDE="${CLAUDE_REAL_BIN:-}"
-if [ -z "$REAL_CLAUDE" ] && [ -n "$wrapper_bin" ]; then
-  REAL_CLAUDE="$wrapper_bin"
-fi
+CCWA_MODE=terminal
+case "${1:-}" in
+  --launcher)  CCWA_MODE=launcher;  shift ;;
+  --reconcile) CCWA_MODE=reconcile; shift ;;
+  --status)    CCWA_MODE=status;    shift ;;
+esac
 
-if [ -z "$REAL_CLAUDE" ]; then
-  for c in \
-    "$HOME/.local/bin/claude" \
-    /usr/local/bin/claude \
-    /usr/bin/claude \
-    /opt/homebrew/bin/claude \
-    "$(command -v claude 2>/dev/null || true)"; do
-
-    [ -n "$c" ] && [ -x "$c" ] || continue
-    [ "$(readlink -f "$c" 2>/dev/null || echo "$c")" = "$self" ] && continue
-
-    REAL_CLAUDE="$c"
-    break
-  done
-fi
-
-[ -n "$REAL_CLAUDE" ] || {
-  echo "claudemax: could not find the real 'claude' binary; set CLAUDE_REAL_BIN" >&2
+# Runaway-loop fuse. Every launch through claudemax increments CCWA_HOPS, and
+# nested sessions inherit it, so it measures nesting depth. Real nesting is a few
+# levels; only a misconfiguration (claude pointing back at claudemax through some
+# indirection) gets anywhere near the limit.
+CCWA_HOPS="${CCWA_HOPS:-0}"
+case "$CCWA_HOPS" in ''|*[!0-9]*) CCWA_HOPS=0 ;; esac
+CCWA_HOPS=$((CCWA_HOPS + 1))
+export CCWA_HOPS
+if [ "$CCWA_HOPS" -gt 40 ]; then
+  echo "claudemax: launch loop detected ($CCWA_HOPS nested launches); check CLAUDE_REAL_BIN and any processWrapper setting" >&2
   exit 1
+fi
+
+_cc_resolve() { readlink -f "$1" 2>/dev/null || printf '%s' "$1"; }
+_cc_is_self() { [ "$(_cc_resolve "$1")" = "$self" ]; }
+# A launch target: an absolute path to an existing, executable regular file.
+_cc_is_exec_file() {
+  case "$1" in /*) [ -f "$1" ] && [ -x "$1" ] ;; *) return 1 ;; esac
 }
 
-# --- Behavior ---------------------------------------------------------------
-
-# Set CC_THINKING_DISPLAY=omitted to hide thinking; default shows summaries.
-DISPLAY_VALUE="${CC_THINKING_DISPLAY:-summarized}"
-case "$DISPLAY_VALUE" in
-  summarized|omitted) ;;
-  *)
-    echo "claudemax: invalid CC_THINKING_DISPLAY=$DISPLAY_VALUE; using summarized" >&2
-    DISPLAY_VALUE="summarized"
+# --- Locate the target --------------------------------------------------------
+#
+# Process-wrapper convention: VS Code's claudeCode.claudeProcessWrapper, and a CLI
+# processWrapper value without --launcher, run  <wrapper> <real executable> <args>.
+# The real executable is recognized by what it is (an absolute path to an
+# executable file), not by its name, so versioned CLI files
+# (~/.local/share/claude/versions/X.Y.Z), Desktop's copy
+# (~/.claude/remote/ccd-cli/X.Y.Z-hash), the extension's bundled
+# .../native-binary/claude and a node interpreter (followed by cli.js) all
+# qualify. A prompt or a flag never looks like that.
+wrapper_bin=""
+launch_target=""
+case "$CCWA_MODE" in
+  launcher)
+    if [ "$#" -eq 0 ] || ! _cc_is_exec_file "$1"; then
+      echo "claudemax --launcher: the next argument must be the absolute path of an executable (got '${1:-}')" >&2
+      exit 2
+    fi
+    if _cc_is_self "$1"; then
+      echo "claudemax --launcher: refusing to launch claudemax itself" >&2
+      exit 2
+    fi
+    launch_target="$1"
+    shift
+    ;;
+  terminal)
+    if [ "$#" -gt 0 ] && _cc_is_exec_file "$1"; then
+      if _cc_is_self "$1"; then
+        echo "claudemax: the first argument is claudemax itself; check your wrapper settings" >&2
+        exit 2
+      fi
+      CCWA_MODE=wrapper
+      wrapper_bin="$1"
+      shift
+    fi
     ;;
 esac
 
-# ===== FEATURE DEFAULTS (edit to taste; environment variables override) =====
-# Master switch: 0 disables every workaround (argument injection AND bundle
-# patches) and reconcile reverts the webview to clean on this launch. When 1,
-# the per-feature toggles below govern.
-CC_WORKAROUNDS="${CC_WORKAROUNDS:-1}"
-# Emergency bundle bypass: 0 means do NOT read or write the webview bundle at all
-# this launch (argument injection is unaffected). Leaves any existing patches in
-# place without uninstalling.
-CC_RECONCILE="${CC_RECONCILE:-1}"
-# context-icon bundle patch: 0 leaves the webview's context-usage icon unpatched.
-CC_PATCH_CONTEXT_ICON="${CC_PATCH_CONTEXT_ICON:-1}"
-# (CC_THINKING_DISPLAY is handled above as DISPLAY_VALUE: summarized | omitted.)
-# markdown copy/export bundle patch: 0 leaves the webview without the copy controls.
-CC_PATCH_MD_COPY="${CC_PATCH_MD_COPY:-1}"
-# ============================================================================
+_cc_usable_bin() {  # an executable that is not this launcher
+  [ -n "$1" ] && [ -x "$1" ] && [ ! -d "$1" ] && ! _cc_is_self "$1"
+}
 
-# --- Optional customizations ------------------------------------------------
+REAL_CLAUDE=""
+if [ "$CCWA_MODE" = launcher ]; then
+  # The CLI pinned this exact file (a versioned binary, Desktop's copy, or the
+  # stable symlink). Never substitute another one.
+  REAL_CLAUDE="$launch_target"
+else
+  if [ -n "${CLAUDE_REAL_BIN:-}" ]; then
+    if _cc_usable_bin "$CLAUDE_REAL_BIN"; then
+      REAL_CLAUDE="$CLAUDE_REAL_BIN"
+    else
+      echo "claudemax: ignoring CLAUDE_REAL_BIN=$CLAUDE_REAL_BIN (not an executable, or claudemax itself)" >&2
+    fi
+  fi
+  if [ -z "$REAL_CLAUDE" ] && [ -n "$wrapper_bin" ]; then
+    REAL_CLAUDE="$wrapper_bin"
+  fi
+  if [ -z "$REAL_CLAUDE" ] && { [ "$CCWA_MODE" = terminal ] || [ "$CCWA_MODE" = wrapper ]; }; then
+    for c in \
+      "$HOME/.local/bin/claude" \
+      /usr/local/bin/claude \
+      /usr/bin/claude \
+      /opt/homebrew/bin/claude \
+      "$(command -v claude 2>/dev/null || true)"; do
+      if _cc_usable_bin "$c"; then
+        REAL_CLAUDE="$c"
+        break
+      fi
+    done
+  fi
+fi
+
+if { [ "$CCWA_MODE" = terminal ] || [ "$CCWA_MODE" = wrapper ]; } && [ -z "$REAL_CLAUDE" ]; then
+  echo "claudemax: could not find the real 'claude' binary; set CLAUDE_REAL_BIN" >&2
+  exit 1
+fi
+
+# --- Optional customizations ---------------------------------------------------
 #
 # Raise reasoning effort - longer, more detailed summaries. Uses more tokens:
 #   export CLAUDE_CODE_EFFORT_LEVEL="${CLAUDE_CODE_EFFORT_LEVEL:-xhigh}"
 #
-# Auto mode - let a classifier pick the effort level per task. This is an
-# ALTERNATIVE to a fixed effort level above (when auto mode is on, a fixed
-# CLAUDE_CODE_EFFORT_LEVEL may be ignored). Another frequently-requested feature:
-#   export CLAUDE_CODE_ENABLE_AUTO_MODE="${CLAUDE_CODE_ENABLE_AUTO_MODE:-1}"
-#
 # Longer network timeout for large requests:
 #   export API_TIMEOUT_MS="${API_TIMEOUT_MS:-600000}"
 
-# --- Routing scrub + local environment --------------------------------------
+# --- Routing scrub + local environment ------------------------------------------
 #
 # CC_SCRUB_ROUTING=1 clears third-party model-routing variables before launch so
 # Claude Code always uses the default Anthropic account. Useful when you also run
@@ -173,14 +198,49 @@ if [ "$CC_SCRUB_ROUTING" != "0" ]; then
 fi
 
 # Personal/local exports go between the markers below. They are a stable splice
-# point: the Linux deploy step and the Windows build.ps1 inject a private env
-# file here, so a personal build never hand-merges into the launcher body.
-# Anything set here (effort level, API timeout, even routing) applies this launch
-# and, coming after the scrub above, wins over it.
+# point: the Linux deploy step and the Windows build.ps1 inject a private env file
+# here, so a personal build never hand-merges into the launcher body. Anything set
+# here applies in every mode; coming after the scrub above, it wins over it, and
+# coming before the feature defaults below, a CC_* toggle exported here is honored.
 # >>> ccwa-local-env >>>
 # <<< ccwa-local-env <<<
 
-# --- x-cc-atis experiment opt-out (OFF by default) ---------------------------
+# ===== FEATURE DEFAULTS (environment variables override) =====================
+CC_WORKAROUNDS="${CC_WORKAROUNDS:-1}"
+CC_RECONCILE="${CC_RECONCILE:-1}"
+CC_PATCH_MD_COPY="${CC_PATCH_MD_COPY:-1}"
+CC_LAUNCHER_RECONCILE="${CC_LAUNCHER_RECONCILE:-0}"
+
+DISPLAY_VALUE="${CC_THINKING_DISPLAY:-summarized}"
+case "$DISPLAY_VALUE" in
+  summarized|omitted|force) ;;
+  *)
+    echo "claudemax: invalid CC_THINKING_DISPLAY=$DISPLAY_VALUE; using summarized" >&2
+    DISPLAY_VALUE=summarized
+    ;;
+esac
+
+CTX_MODE="${CC_PATCH_CONTEXT_ICON:-auto}"
+case "$CTX_MODE" in
+  auto|force|0) ;;
+  1) CTX_MODE=auto ;;
+  *)
+    echo "claudemax: invalid CC_PATCH_CONTEXT_ICON=$CTX_MODE; using auto" >&2
+    CTX_MODE=auto
+    ;;
+esac
+
+MD_ASSISTANT="${CC_MD_COPY_ASSISTANT:-auto}"
+case "$MD_ASSISTANT" in
+  auto|always) ;;
+  *)
+    echo "claudemax: invalid CC_MD_COPY_ASSISTANT=$MD_ASSISTANT; using auto" >&2
+    MD_ASSISTANT=auto
+    ;;
+esac
+# =============================================================================
+
+# --- x-cc-atis experiment opt-out (OFF by default) -----------------------------
 #
 # CC_ATIS_OPTOUT=1 applies the verified 2026-07-07 mitigation for the
 # server-side experiment that blanks Opus 4.8 thinking summaries (README
@@ -206,7 +266,8 @@ fi
 # parse never replaces the file), best-effort (never blocks the launch). The
 # purge half needs jq; without it the launcher warns and still sets the env
 # vars (an already-cached assignment is still sent until purged by hand - see
-# the README's manual recipe).
+# the README's manual recipe). Runs only when launching (not for --reconcile or
+# --status).
 CC_ATIS_OPTOUT="${CC_ATIS_OPTOUT:-0}"
 
 _cc_atis_optout() {
@@ -236,127 +297,232 @@ _cc_atis_optout() {
   fi
 }
 
-_cc_atis_optout || true
+# --- Claude Code settings (read-only) -------------------------------------------
 
-# --- Inject the thinking-display fix into the launch args -------------------
+# Print true/false for a top-level boolean key of a JSON settings file; print
+# nothing when the file or key is missing, unreadable, or not a boolean.
+_cc_json_bool() {
+  local f="$1" k="$2" v=""
+  [ -f "$f" ] && [ -r "$f" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    v="$(jq -r --arg k "$k" 'if type == "object" and has($k) and ((.[$k] | type) == "boolean") then (.[$k] | tostring) else empty end' "$f" 2>/dev/null || true)"
+  else
+    v="$(grep -o -E "\"$k\"[[:space:]]*:[[:space:]]*(true|false)" "$f" 2>/dev/null | tail -n 1 | grep -o -E '(true|false)$' || true)"
+  fi
+  case "$v" in true|false) printf '%s' "$v" ;; esac
+  return 0
+}
+
+_cc_managed_settings_file() {
+  if [ -n "${CCWA_MANAGED_SETTINGS:-}" ]; then
+    printf '%s' "$CCWA_MANAGED_SETTINGS"
+    return 0
+  fi
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    Darwin) printf '%s' "/Library/Application Support/ClaudeCode/managed-settings.json" ;;
+    *) printf '%s' "/etc/claude-code/managed-settings.json" ;;
+  esac
+}
+
+# Effective showThinkingSummaries, using Claude Code's precedence (managed > local >
+# project > user), limited to the sources this launch loads (--setting-sources).
+# Prints true, false, or nothing (unset).
+_cc_show_thinking_summaries() {
+  local sources="$1" v f
+  v="$(_cc_json_bool "$(_cc_managed_settings_file)" showThinkingSummaries)"
+  if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
+  for f in "local:./.claude/settings.local.json" \
+           "project:./.claude/settings.json" \
+           "user:${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"; do
+    case ",$sources," in *",${f%%:*},"*) ;; *) continue ;; esac
+    v="$(_cc_json_bool "${f#*:}" showThinkingSummaries)"
+    if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
+  done
+  return 0
+}
+
+# --- Thinking-display decision ---------------------------------------------------
 #
-# Fire on a real agent invocation. Surfaces signal a real run differently:
-#   - the VS Code extension passes "--max-thinking-tokens N" (N > 0) plus the
-#     stream-json I/O flags, and does NOT pass "--thinking adaptive" or "-p";
-#   - the SDK / older extensions pass "--thinking adaptive" (or "enabled");
-#   - headless passes "-p" / "--print".
-#
-# Skip injection when:
-#   - thinking is explicitly disabled
-#   - --thinking-display is already present (no double-inject vs a patched extension)
-#   - CC_THINKING_DISPLAY=omitted
-#   - the command is a subcommand/probe such as mcp, config, or --version,
-#     which carries none of these markers
+# A real agent run carries one of these markers:
+#   - the VS Code extension: "--max-thinking-tokens N" (N > 0) + stream-json I/O;
+#   - the SDK / older extensions: "--thinking adaptive" (or "enabled");
+#   - headless: "-p" / "--print".
+# Subcommands and probes (mcp, config, --version, ...) carry none of them.
+# Nothing is injected when thinking is disabled, when the launch is transparent
+# (--launcher mode or one of Claude Code's internal entrypoints), or when the
+# arguments contain "--" (everything after it belongs to a nested command).
 
 args=("$@")
-have_display=false
-thinking_adaptive=false
-thinking_disabled=false
-print_mode=false
-max_thinking_on=false
-prev=""
+transparent=false
+if [ "$CCWA_MODE" = launcher ]; then transparent=true; fi
+case "${1:-}" in
+  --bg-pty-host|--bg-spare|--daemon-worker|--attach-serve|--chrome-native-host|--preload|daemon)
+    transparent=true ;;
+esac
 
+have_display=false
+display_value=""
+run_marker=false
+thinking_disabled=false
+end_of_opts=false
+setting_sources="user,project,local"
+prev=""
 for a in "$@"; do
+  if [ "$a" = "--" ]; then
+    end_of_opts=true
+    break
+  fi
+  case "$prev" in
+    --thinking)
+      case "$a" in
+        adaptive|enabled) run_marker=true ;;
+        disabled) thinking_disabled=true ;;
+      esac
+      ;;
+    --max-thinking-tokens)
+      if [ "$a" != "0" ]; then run_marker=true; fi
+      ;;
+    --thinking-display) display_value="$a" ;;
+    --setting-sources) setting_sources="$a" ;;
+  esac
   case "$a" in
-    --thinking-display|--thinking-display=*)
-      have_display=true
-      ;;
-    --thinking=adaptive|--thinking=enabled)
-      thinking_adaptive=true
-      ;;
-    --thinking=disabled)
-      thinking_disabled=true
-      ;;
+    --thinking-display) have_display=true ;;
+    --thinking-display=*) have_display=true; display_value="${a#*=}" ;;
+    --thinking=adaptive|--thinking=enabled) run_marker=true ;;
+    --thinking=disabled) thinking_disabled=true ;;
     --max-thinking-tokens=*)
       v="${a#*=}"
-      if [ -n "$v" ] && [ "$v" != "0" ]; then
-        max_thinking_on=true
-      fi
+      if [ -n "$v" ] && [ "$v" != "0" ]; then run_marker=true; fi
       ;;
-    -p|--print)
-      print_mode=true
-      ;;
+    -p|--print) run_marker=true ;;
+    --setting-sources=*) setting_sources="${a#*=}" ;;
   esac
-
-  if [ "$prev" = "--thinking" ]; then
-    case "$a" in
-      adaptive|enabled)
-        thinking_adaptive=true
-        ;;
-      disabled)
-        thinking_disabled=true
-        ;;
-    esac
-  fi
-
-  if [ "$prev" = "--max-thinking-tokens" ] && [ "$a" != "0" ]; then
-    max_thinking_on=true
-  fi
-
   prev="$a"
 done
 
-if [ "$CC_WORKAROUNDS" != "0" ] \
-  && [ "$have_display" = false ] \
-  && [ "$thinking_disabled" = false ] \
-  && [ "$DISPLAY_VALUE" != "omitted" ] \
-  && { [ "$thinking_adaptive" = true ] || [ "$print_mode" = true ] || [ "$max_thinking_on" = true ]; }; then
-  args+=(--thinking-display "$DISPLAY_VALUE")
+thinking_action=none
+if [ "$CC_WORKAROUNDS" != "0" ] && [ "$transparent" = false ] && [ "$end_of_opts" = false ] \
+   && [ "$thinking_disabled" = false ] && [ "$run_marker" = true ]; then
+  case "$DISPLAY_VALUE" in
+    summarized)
+      if [ "$have_display" = false ] \
+         && [ "$(_cc_show_thinking_summaries "$setting_sources")" != "false" ]; then
+        thinking_action=add
+      fi
+      ;;
+    force)
+      if [ "$have_display" = false ]; then
+        thinking_action=add
+      elif [ "$display_value" != "summarized" ]; then
+        thinking_action=replace
+      fi
+      ;;
+  esac
 fi
 
-# --- Reconcile the webview bundle: apply enabled bundle-patch features, undo
-#     disabled ones, PER FILE, every launch ---------------------------------
+case "$thinking_action" in
+  add) args+=(--thinking-display summarized) ;;
+  replace)
+    new_args=()
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--thinking-display" ]; then
+        new_args+=(summarized)
+        prev=""
+        continue
+      fi
+      case "$a" in
+        --thinking-display=*) new_args+=("--thinking-display=summarized") ;;
+        *) new_args+=("$a") ;;
+      esac
+      prev="$a"
+    done
+    args=(${new_args[@]+"${new_args[@]}"})
+    ;;
+esac
+
+# --- Reconcile the webview bundle ------------------------------------------------
 #
-# Generic engine (replaces the single hard-coded context-icon sed). Each
-# bundle-patch feature registers, per target file, an idempotent + reversible
-# (apply, undo) pair. Every applied edit carries an ownership MARKER, and undo
-# keys off our own fingerprints (the MARKER, plus any legacy unmarked form an
-# older version of this tool wrote), so the launcher reverses ONLY its own edits
+# Each bundle-patch feature registers, per target file, an idempotent and
+# reversible (apply, undo) pair. Every applied edit carries an ownership MARKER,
+# and undo keys off our own fingerprints (the marker, plus any legacy unmarked form
+# an older version of this tool wrote), so the launcher reverses ONLY its own edits
 # and never touches upstream code that merely resembles a patched value.
 #
 # Per-file reconcile (see TECHNICAL.md "patch composition"):
 #   C = current bytes with every KNOWN feature's undo applied in REVERSE order
-#       (the pristine bundle, regardless of which of our patches were present)
 #   D = C with every ENABLED feature's apply applied in FORWARD order
 #   write D only when it differs from the current bytes (idempotent)
 #
-# Best-effort: every step is guarded and the whole pass runs under `|| true`, so
-# it can never block the launch. Writes go through a metadata-preserving temp
-# (`cp -p`, portable - the GNU-only `--reference` is avoided so this also works
-# on macOS/BSD) and an atomic `mv -f`; a failed step leaves the original
-# untouched.
+# Best-effort: every step is guarded and the whole pass runs under `|| true`.
+# Writes go through a metadata-preserving temp (`cp -p`, portable) and an atomic
+# `mv -f`; a failed step leaves the original untouched. A per-webview stamp (the
+# checksums of index.js + index.css, the toggles, and this launcher's own
+# checksum) skips the whole pass when nothing changed, so warnings print once per
+# bundle rather than on every launch.
 #
-# context-icon feature - the context-usage component in webview/index.js. The
-# guard pair has had two minified shapes:
-#   <=2.1.32x (inside an if-block):  if(t===0)return null;if(c>=50)return null}
-#     -> if(c>=101)return null}/*ccwa-context-icon:t:c*/
-#   2.1.326+ (component's own early return):
-#                                    if(t===0)return null;if(r>=50)return null;
-#     -> if(r>=101)return null;/*ccwa-context-icon:t:r*/
-# The second variable is "% of context remaining" (maxes at 100), so >=101 never
-# fires. Removing the ===0 guard keeps the icon visible across a reload gap; it
-# may briefly show 0% until the webview receives fresh usage data. The trailing
-# /*ccwa-context-icon:<first-var>:<remaining-var>*/ is our ownership marker.
-# Maintenance: this keys off the minified guard pair shape above, not the
-# component name or exact minified variable names, and keeps whichever
-# terminator ("}" or ";") it matched so undo restores the exact bytes; if a
-# future build changes that shape, apply no-ops loudly (a one-line warning)
-# until the anchor here is updated.
+# context-icon feature - the context-usage component in webview/index.js. Each
+# clean bundle is classified by what its code does:
+#   legacy  a hard-coded guard hides the icon below 50% (<=2.1.338). Two minified
+#           shapes, patched so the guard never fires:
+#             if(t===0)return null;if(c>=50)return null}  (<=2.1.32x, in an if-block)
+#               -> if(c>=101)return null}/*ccwa-context-icon:t:c*/
+#             if(t===0)return null;if(r>=50)return null;  (2.1.326+, early return)
+#               -> if(r>=101)return null;/*ccwa-context-icon:t:r*/
+#           The second variable is "% of context remaining" (maxes at 100), so
+#           >=101 never fires; the matched terminator is kept so undo restores the
+#           exact bytes.
+#   native  visibility follows claudeCode.contextUsageThreshold (2.1.339+): a
+#           component with a `threshold` prop that returns null when the % used is
+#           <= threshold. Left alone in auto mode. CC_PATCH_CONTEXT_ICON=force
+#           rewrites its guard so the icon always shows:
+#             if(t===0||i<=n)return null
+#               -> if(i<0)return null/*ccwa-context-icon:native:t:i:n*/
+#   other   native-unverified (the setting is wired but the component shape is
+#           new), unknown (indicator present, guard not recognized), absent (no
+#           indicator), ambiguous (several matches): nothing is patched, and
+#           everything except native-unverified warns once.
+# Maintenance: these anchors key off the guard shapes above, not component names
+# or minified variable names. A new shape gets one new anchor plus a test fixture.
 
 # A bundle feature is enabled when the master switch is on AND its own toggle is
 # on. CC_WORKAROUNDS=0 forces every feature off, so reconcile reverts to clean.
 _cc_feature_enabled() {
   [ "$CC_WORKAROUNDS" != "0" ] || return 1
   case "$1" in
-    context-icon) [ "$CC_PATCH_CONTEXT_ICON" != "0" ] ;;
+    context-icon) [ "$CTX_MODE" != "0" ] ;;
     md-copy) [ "$CC_PATCH_MD_COPY" != "0" ] ;;
     *) return 1 ;;
   esac
+}
+
+# Count native guards: extract each candidate component (no backreference, fast),
+# then keep only those whose guard compares against their own threshold prop.
+_cc_ctx_native_count() {
+  { grep -o 'function [A-Za-z_$][A-Za-z0-9_$]*({[^{}]*threshold:[A-Za-z_$][A-Za-z0-9_$]*[^{}]*}){[^{}]*if([A-Za-z_$][A-Za-z0-9_$]*===0||[A-Za-z_$][A-Za-z0-9_$]*<=[A-Za-z_$][A-Za-z0-9_$]*)return null' "$1" 2>/dev/null || true; } \
+    | { sed -n '/threshold:\([A-Za-z_$][A-Za-z0-9_$]*\)[^{}]*}){[^{}]*if([A-Za-z_$][A-Za-z0-9_$]*===0||[A-Za-z_$][A-Za-z0-9_$]*<=\1)return null$/p' || true; } \
+    | wc -l | tr -d ' '
+}
+
+_cc_ctx_legacy_count() {
+  (grep -E -o 'if\([A-Za-z_$][A-Za-z0-9_$]*===0\)return null;if\([A-Za-z_$][A-Za-z0-9_$]*>=50\)return null[};]' "$1" 2>/dev/null || true) \
+    | wc -l | tr -d ' '
+}
+
+# Classify a CLEAN (all-undone) index.js. Prints one of: native, legacy, both,
+# ambiguous, native-unverified, unknown, absent.
+_cc_ctx_classify() {
+  local f="$1" n l
+  n="$(_cc_ctx_native_count "$f")"
+  l="$(_cc_ctx_legacy_count "$f")"
+  if [ "$n" -gt 1 ] || [ "$l" -gt 1 ]; then echo ambiguous
+  elif [ "$n" = 1 ] && [ "$l" = 1 ]; then echo both
+  elif [ "$n" = 1 ]; then echo native
+  elif [ "$l" = 1 ]; then echo legacy
+  elif grep -qF 'contextUsageThreshold' "$f" 2>/dev/null; then echo native-unverified
+  elif grep -qF '% context used' "$f" 2>/dev/null; then echo unknown
+  else echo absent
+  fi
 }
 
 # apply/undo operate on a path in place. Each is a no-op when its target state is
@@ -364,12 +530,8 @@ _cc_feature_enabled() {
 _cc_apply_context_icon() {
   local f="$1" tmp count
   if grep -q '/\*ccwa-context-icon' "$f" 2>/dev/null; then return 0; fi   # already marked
-  count="$( (grep -E -o 'if\([A-Za-z_$][A-Za-z0-9_$]*===0\)return null;if\([A-Za-z_$][A-Za-z0-9_$]*>=50\)return null[};]' "$f" 2>/dev/null || true) | wc -l | tr -d ' ')"
-  if [ "$count" = "0" ]; then
-    echo "claudemax: context-icon anchor not found in $f (extension changed?); skipping" >&2
-    return 0
-  fi
-  if [ "$count" != "1" ]; then return 0; fi   # ambiguous (version changed) - skip
+  count="$(_cc_ctx_legacy_count "$f")"
+  if [ "$count" != "1" ]; then return 0; fi   # absent or ambiguous - skip
   tmp="${f}.ccapply.$$"
   if sed 's#if(\([A-Za-z_$][A-Za-z0-9_$]*\)===0)return null;if(\([A-Za-z_$][A-Za-z0-9_$]*\)>=50)return null\([};]\)#if(\2>=101)return null\3/*ccwa-context-icon:\1:\2*/#' "$f" > "$tmp" 2>/dev/null \
      && [ -s "$tmp" ] && grep -q '/\*ccwa-context-icon' "$tmp" 2>/dev/null; then
@@ -378,18 +540,28 @@ _cc_apply_context_icon() {
   rm -f "$tmp" 2>/dev/null || true
 }
 
+_cc_apply_context_icon_native() {
+  local f="$1" tmp
+  if grep -q '/\*ccwa-context-icon:native:' "$f" 2>/dev/null; then return 0; fi   # already marked
+  tmp="${f}.ccapply.$$"
+  if sed 's#\(function [A-Za-z_$][A-Za-z0-9_$]*({[^{}]*threshold:\([A-Za-z_$][A-Za-z0-9_$]*\)[^{}]*}){[^{}]*\)if(\([A-Za-z_$][A-Za-z0-9_$]*\)===0||\([A-Za-z_$][A-Za-z0-9_$]*\)<=\2)return null#\1if(\4<0)return null/*ccwa-context-icon:native:\3:\4:\2*/#' "$f" > "$tmp" 2>/dev/null \
+     && [ -s "$tmp" ] && grep -q '/\*ccwa-context-icon:native:' "$tmp" 2>/dev/null; then
+    cat "$tmp" > "$f" 2>/dev/null || true
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+}
+
 _cc_undo_context_icon() {
-  # Revert our edit to the pristine upstream form. Recognized fingerprints are:
-  # the current metadata-marked form; the legacy bare (metadata-less) marker on
-  # arbitrary guard names (older var-agnostic write); and legacy bare/unmarked
-  # forms that older t/c-only versions wrote. Marked substitutions run first
-  # because bare strings are prefixes of marked strings; a final pass strips any
-  # leftover bare marker so apply (which exits early on ANY marker) is never
-  # wedged by an unrecognized form. We deliberately do NOT do a generic
-  # >=101->=50 rewrite: a bare >=101 guard with no marker is not necessarily ours,
-  # and rewriting it would corrupt upstream code that merely resembles a patched
-  # value (the ownership invariant above). Every form we actually write is covered
-  # by the scoped substitutions below.
+  # Revert our edits to the pristine upstream form. Recognized fingerprints are:
+  # the native force marker; the current metadata-marked legacy form; the legacy
+  # bare (metadata-less) marker on arbitrary guard names (older var-agnostic
+  # write); and legacy bare/unmarked forms that older t/c-only versions wrote.
+  # Marked substitutions run first because bare strings are prefixes of marked
+  # strings; a final pass strips any leftover bare marker so apply (which exits
+  # early on ANY marker) is never wedged by an unrecognized form. We deliberately
+  # do NOT do a generic >=101->=50 rewrite: a bare >=101 guard with no marker is
+  # not necessarily ours, and rewriting it would corrupt upstream code that merely
+  # resembles a patched value (the ownership invariant above).
   local f="$1" tmp
   # Nothing of ours: no >=101 guard AND no leftover marker. The marker check is
   # load-bearing - a file an older buggy undo left wedged (gate already reverted to
@@ -399,7 +571,8 @@ _cc_undo_context_icon() {
     || grep -qF '/*ccwa-context-icon' "$f" 2>/dev/null \
     || return 0
   tmp="${f}.ccundo.$$"
-  if sed -e 's#if(\([A-Za-z_$][A-Za-z0-9_$]*\)>=101)return null\([};]\)/\*ccwa-context-icon:\([A-Za-z_$][A-Za-z0-9_$]*\):\1\*/#if(\3===0)return null;if(\1>=50)return null\2#g' \
+  if sed -e 's#if(\([A-Za-z_$][A-Za-z0-9_$]*\)<0)return null/\*ccwa-context-icon:native:\([A-Za-z_$][A-Za-z0-9_$]*\):\1:\([A-Za-z_$][A-Za-z0-9_$]*\)\*/#if(\2===0||\1<=\3)return null#g' \
+         -e 's#if(\([A-Za-z_$][A-Za-z0-9_$]*\)>=101)return null\([};]\)/\*ccwa-context-icon:\([A-Za-z_$][A-Za-z0-9_$]*\):\1\*/#if(\3===0)return null;if(\1>=50)return null\2#g' \
          -e 's#if(\([A-Za-z_$][A-Za-z0-9_$]*\)===0)return null;if(\([A-Za-z_$][A-Za-z0-9_$]*\)>=101)return null}/\*ccwa-context-icon\*/#if(\1===0)return null;if(\2>=50)return null}#g' \
          -e 's#if(c>=101)return null}/\*ccwa-context-icon\*/#if(t===0)return null;if(c>=50)return null}#g' \
          -e 's#if(t===0)return null;if(c>=101)return null}#if(t===0)return null;if(c>=50)return null}#g' \
@@ -416,9 +589,9 @@ _cc_undo_context_icon() {
 # /* cc-md-copy v1 */ ... /* /cc-md-copy v1 */ (its ownership marker). apply
 # appends the block at END-OF-FILE; undo removes exactly that OPEN..CLOSE block
 # (marker-scoped, keeps any bytes after CLOSE), so it composes with context-icon
-# (an in-place swap elsewhere in index.js) regardless of ordering. The payload below is GENERATED from
-# fixes/markdown-copy-export/webview-inject.{js,css} by tools/gen-embeds; do not
-# edit it by hand (CI drift check: tools/gen-embeds --check).
+# (an in-place swap elsewhere in index.js) regardless of ordering. The payload
+# below is GENERATED from fixes/markdown-copy-export/webview-inject.{js,css} by
+# tools/gen-embeds; do not edit it by hand (CI drift check: tools/gen-embeds --check).
 # >>>CCWA-MD-COPY-EMBED>>> (generated by tools/gen-embeds; do not edit)
 _cc_md_copy_js() { cat <<'CCMDCOPYJS'
 /* cc-md-copy: per-message and whole-conversation copy (Markdown) for the
@@ -427,6 +600,8 @@ _cc_md_copy_js() { cat <<'CCMDCOPYJS'
  * copy actually succeeds (no text label, no menu). Additive and read-only w.r.t.
  * app state; keyed on stable CSS-module class prefixes, so it fails safe (controls
  * simply do not appear) if a prefix moves.
+ * Payload rev 2 (2026-12): on assistant replies that already carry Claude Code's
+ * native per-message copy button (extension 2.1.339+), no extra control is added.
  * Exposes its pure functions for node unit tests; boot()s only in a real webview. */
 /* Leading ';' so that, appended after the bundle, this IIFE can never be parsed as
  * a call on the bundle's final expression if it lacks a trailing semicolon (ASI
@@ -448,6 +623,14 @@ _cc_md_copy_js() { cat <<'CCMDCOPYJS'
   // (already aggregates all blocks; sanitizeClone is the correctness gate).
   var ASSISTANT_CONTENT = "";
   var FEEDBACK_MS = 2000; // how long the checkmark shows after a successful copy
+  // Assistant replies: "auto" defers to Claude Code's native per-message copy button
+  // when the reply already has one; "always" adds ours regardless. The installer
+  // (launcher / add-md-copy.py) rewrites this exact line for "always".
+  var ASSISTANT_MODE = "auto";
+  // Native per-message copy controls (2.1.339+: "Copy response" / "Copy message" in
+  // the reply's action row). Any match inside an assistant bubble counts.
+  var NATIVE_COPY = '[data-message-actions] button, [data-answer-actions] button, ' +
+    '[class*="copyResponseButton_"], button[aria-label^="Copy response"], button[aria-label^="Copy message"]';
 
   // ---- HTML -> Markdown (DOM walk) -------------------------------------------
   // Uses only: nodeType, tagName, childNodes, textContent, getAttribute, className.
@@ -683,7 +866,8 @@ _cc_md_copy_js() { cat <<'CCMDCOPYJS'
   } else if (typeof module !== "undefined" && module.exports) {
     module.exports = { htmlToMarkdown: htmlToMarkdown, sanitizeClone: sanitizeClone,
                        classifyBubble: classifyBubble, conversationToMarkdown: conversationToMarkdown,
-                       hasCopyableContent: hasCopyableContent, copyText: copyText };
+                       hasCopyableContent: hasCopyableContent, copyText: copyText,
+                       hasNativeCopy: hasNativeCopy, wantsControl: wantsControl };
   }
 
   // ---- live-webview wiring (runs only when a document exists) ----------------
@@ -808,6 +992,18 @@ _cc_md_copy_js() { cat <<'CCMDCOPYJS'
     return wrap;
   }
 
+  // True when the bubble already carries a native per-message copy button.
+  function hasNativeCopy(bubble) {
+    try { return !!(bubble && bubble.querySelector && bubble.querySelector(NATIVE_COPY)); } catch (_) { return false; }
+  }
+
+  // Whether this bubble should carry our control: it has copyable content, and it is
+  // not an assistant reply whose native copy button already covers it (auto mode).
+  function wantsControl(bubble, role) {
+    if (role === "assistant" && ASSISTANT_MODE !== "always" && hasNativeCopy(bubble)) return false;
+    return hasCopyableContent(contentNodeOf(bubble, role), role);
+  }
+
   function decorate(bubble) {
     try {
       var role = classifyBubble(bubble);
@@ -815,9 +1011,10 @@ _cc_md_copy_js() { cat <<'CCMDCOPYJS'
       // Idempotent: keep exactly one control. A React re-render of the bubble can
       // leave a stale control behind or transiently defeat an "already decorated"
       // guard, which is what produced duplicate rows of buttons; prune any extras
-      // every sweep and only add one when none remain.
+      // every sweep and only add one when none remain. A bubble that no longer
+      // wants a control (no content, or the native button appeared) loses ours.
       var existing = bubble.querySelectorAll ? bubble.querySelectorAll("." + CONTROL_PREFIX) : null;
-      if (!hasCopyableContent(contentNodeOf(bubble, role), role)) {
+      if (!wantsControl(bubble, role)) {
         if (existing && existing.length) {
           for (var j = existing.length - 1; j >= 0; j--) {
             if (existing[j] && existing[j].parentNode) existing[j].parentNode.removeChild(existing[j]);
@@ -943,6 +1140,19 @@ CCMDCOPYCSS
 }
 # <<<CCWA-MD-COPY-EMBED<<<
 
+# The JS payload with CC_MD_COPY_ASSISTANT applied: "always" rewrites the single
+# ASSISTANT_MODE line, so the block stays byte-identical across deliveries for the
+# same setting.
+_cc_md_copy_payload() {  # $1 = js|css
+  if [ "$1" = css ]; then
+    _cc_md_copy_css
+  elif [ "$MD_ASSISTANT" = always ]; then
+    _cc_md_copy_js | sed 's/^  var ASSISTANT_MODE = "auto";$/  var ASSISTANT_MODE = "always";/'
+  else
+    _cc_md_copy_js
+  fi
+}
+
 _cc_md_copy_has() { grep -qF '/* cc-md-copy v1 */' "$1" 2>/dev/null; }
 
 # Append our sentinel block (byte-identical to the node/python deliveries):
@@ -953,7 +1163,7 @@ _cc_apply_md_copy() {  # $1=file  $2=js|css
   tmp="${f}.ccmdapply.$$"
   if { cat "$f" \
        && printf '\n/* cc-md-copy v1 */\n' \
-       && { if [ "$kind" = css ]; then _cc_md_copy_css; else _cc_md_copy_js; fi; } \
+       && _cc_md_copy_payload "$kind" \
        && printf '/* /cc-md-copy v1 */\n'; } > "$tmp" 2>/dev/null \
      && [ -s "$tmp" ] && _cc_md_copy_has "$tmp"; then
     cat "$tmp" > "$f" 2>/dev/null || true
@@ -991,8 +1201,9 @@ _cc_undo_md_copy() {
 
 # Shared tail for both file reconcilers: write `patched` if it differs from the
 # live file, taking the one-time pristine snapshot (= `base`) on first change.
+# Returns 0 when the live file ends up in the desired state, 1 when a write failed.
 _cc_commit_reconciled() {  # $1=f  $2=base  $3=patched
-  local f="$1" base="$2" patched="$3" tmpmeta
+  local f="$1" base="$2" patched="$3" tmpmeta rc=0
   if cmp -s "$patched" "$f"; then rm -f "$base" "$patched" 2>/dev/null || true; return 0; fi
   if [ ! -e "${f}.bak-cc-workarounds" ]; then
     if cp -p "$f" "${f}.bak-cc-workarounds" 2>/dev/null; then
@@ -1001,29 +1212,52 @@ _cc_commit_reconciled() {  # $1=f  $2=base  $3=patched
   fi
   tmpmeta="${f}.ccwrite.$$"
   if cp -p "$f" "$tmpmeta" 2>/dev/null && cat "$patched" > "$tmpmeta" 2>/dev/null; then
-    mv -f "$tmpmeta" "$f" 2>/dev/null || rm -f "$tmpmeta" 2>/dev/null || true
+    if ! mv -f "$tmpmeta" "$f" 2>/dev/null; then
+      rm -f "$tmpmeta" 2>/dev/null || true
+      rc=1
+    fi
   else
     rm -f "$tmpmeta" 2>/dev/null || true
+    rc=1
   fi
   rm -f "$base" "$patched" 2>/dev/null || true
+  return "$rc"
 }
 
 # Reconcile webview/index.js. Registry (forward apply order): context-icon
 # (in-place), then md-copy (append, registered LAST). Undo runs in REVERSE.
 _cc_reconcile_index_js() {
-  local f="$1" base patched
+  local f="$1" base patched state
   [ -f "$f" ] && [ -r "$f" ] || return 0
   base="${f}.ccbase.$$"
   patched="${f}.ccnew.$$"
-  cp "$f" "$base" 2>/dev/null || { rm -f "$base" 2>/dev/null || true; return 0; }
+  cp "$f" "$base" 2>/dev/null || { rm -f "$base" 2>/dev/null || true; return 1; }
 
   # Clean base C = current with every KNOWN feature undone, REVERSE order.
   _cc_undo_md_copy "$base"
   _cc_undo_context_icon "$base"
 
   # Desired D = C with every ENABLED feature applied, FORWARD order.
-  cp "$base" "$patched" 2>/dev/null || { rm -f "$base" "$patched" 2>/dev/null || true; return 0; }
-  if _cc_feature_enabled context-icon; then _cc_apply_context_icon "$patched"; fi
+  cp "$base" "$patched" 2>/dev/null || { rm -f "$base" "$patched" 2>/dev/null || true; return 1; }
+  if _cc_feature_enabled context-icon; then
+    state="$(_cc_ctx_classify "$base")"
+    case "$CTX_MODE:$state" in
+      auto:legacy|force:legacy|force:both) _cc_apply_context_icon "$patched" ;;
+    esac
+    case "$CTX_MODE:$state" in
+      force:native|force:both) _cc_apply_context_icon_native "$patched" ;;
+    esac
+    case "$state" in
+      unknown) echo "claudemax: context-icon anchor not found in $f (extension changed?); skipping" >&2 ;;
+      absent) echo "claudemax: context-icon anchor not found in $f (no context indicator in this build); skipping" >&2 ;;
+      ambiguous) echo "claudemax: context-icon guard is ambiguous in $f (several matches); skipping" >&2 ;;
+      native-unverified)
+        if [ "$CTX_MODE" = force ]; then
+          echo "claudemax: CC_PATCH_CONTEXT_ICON=force, but the native guard in $f is not a recognized shape; skipping" >&2
+        fi
+        ;;
+    esac
+  fi
   if _cc_feature_enabled md-copy; then _cc_apply_md_copy "$patched" js; fi
 
   _cc_commit_reconciled "$f" "$base" "$patched"
@@ -1035,47 +1269,190 @@ _cc_reconcile_index_css() {
   [ -f "$f" ] && [ -r "$f" ] || return 0
   base="${f}.ccbase.$$"
   patched="${f}.ccnew.$$"
-  cp "$f" "$base" 2>/dev/null || { rm -f "$base" 2>/dev/null || true; return 0; }
+  cp "$f" "$base" 2>/dev/null || { rm -f "$base" 2>/dev/null || true; return 1; }
 
   _cc_undo_md_copy "$base"
 
-  cp "$base" "$patched" 2>/dev/null || { rm -f "$base" "$patched" 2>/dev/null || true; return 0; }
+  cp "$base" "$patched" 2>/dev/null || { rm -f "$base" "$patched" 2>/dev/null || true; return 1; }
   if _cc_feature_enabled md-copy; then _cc_apply_md_copy "$patched" css; fi
 
   _cc_commit_reconciled "$f" "$base" "$patched"
 }
 
-_cc_reconcile() {
-  [ "$CC_RECONCILE" != "0" ] || return 0   # emergency bypass: touch nothing
-  local d extdir f
-  # Most precise target: walk up from REAL_CLAUDE to the extension root.
-  d="$(dirname "$REAL_CLAUDE" 2>/dev/null || echo "")"
-  extdir=""
-  while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
-    case "${d##*/}" in anthropic.claude-code-*) extdir="$d"; break ;; esac
-    d="$(dirname "$d" 2>/dev/null || echo "")"
-  done
-  if [ -n "$extdir" ]; then
-    _cc_reconcile_index_js "$extdir/webview/index.js"
-    _cc_reconcile_index_css "$extdir/webview/index.css"
-  fi
+# --- Reconcile cache (stamps) ----------------------------------------------------
 
-  # Also cover any installed extension under this user's VS Code dirs (terminal
-  # launches, or when the real binary is the standalone CLI). Unmatched globs
-  # fall through harmlessly - _cc_reconcile_index_js skips non-files.
+CCWA_SIG=""
+_cc_launcher_sig() {
+  if [ -z "$CCWA_SIG" ]; then
+    CCWA_SIG="$(cksum < "$self" 2>/dev/null | tr -s ' ' '.' || echo none)"
+  fi
+  printf '%s' "$CCWA_SIG"
+}
+
+_cc_stamp_file() {  # $1 = webview dir
+  local root="${XDG_CACHE_HOME:-$HOME/.cache}/claudemax/stamps" id
+  id="$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+  printf '%s/%s' "$root" "$id"
+}
+
+_cc_dir_key() {  # $1 = webview dir
+  local d="$1" js css
+  js="$(cksum < "$d/index.js" 2>/dev/null | tr -s ' ' '.' || echo none)"
+  css="$(cksum < "$d/index.css" 2>/dev/null | tr -s ' ' '.' || echo none)"
+  printf 'js=%s css=%s w=%s c=%s m=%s a=%s l=%s' \
+    "$js" "$css" "$CC_WORKAROUNDS" "$CTX_MODE" "$CC_PATCH_MD_COPY" "$MD_ASSISTANT" "$(_cc_launcher_sig)"
+}
+
+_cc_reconcile_dir() {  # $1 = webview dir
+  local d="$1" sf key ok=0
+  [ -f "$d/index.js" ] || [ -f "$d/index.css" ] || return 0
+  sf="$(_cc_stamp_file "$d")"
+  key="$(_cc_dir_key "$d")"
+  if [ -f "$sf" ] && [ "$(cat "$sf" 2>/dev/null || true)" = "$key" ]; then
+    return 0   # unchanged since the last pass
+  fi
+  _cc_reconcile_index_js "$d/index.js" || ok=1
+  _cc_reconcile_index_css "$d/index.css" || ok=1
+  if [ "$ok" = 0 ] && mkdir -p "${sf%/*}" 2>/dev/null; then
+    if _cc_dir_key "$d" > "$sf.$$" 2>/dev/null; then
+      mv -f "$sf.$$" "$sf" 2>/dev/null || rm -f "$sf.$$" 2>/dev/null || true
+    else
+      rm -f "$sf.$$" 2>/dev/null || true
+    fi
+  fi
+  return 0
+}
+
+# Webview dirs to reconcile: the extension that owns $1 (walk up from the binary
+# to a dir named anthropic.claude-code-*), then every install under this user's
+# VS Code dirs (terminal launches, or a standalone CLI binary).
+_cc_webview_dirs() {  # $1 = seed path (may be empty)
+  local d extdir="" f
+  if [ -n "${1:-}" ]; then
+    d="$(dirname "$1" 2>/dev/null || echo "")"
+    while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
+      case "${d##*/}" in anthropic.claude-code-*) extdir="$d"; break ;; esac
+      d="$(dirname "$d" 2>/dev/null || echo "")"
+    done
+  fi
+  if [ -n "$extdir" ] && [ -d "$extdir/webview" ]; then printf '%s\n' "$extdir/webview"; fi
   for f in \
-    "$HOME"/.vscode/extensions/anthropic.claude-code-*/webview/index.js \
-    "$HOME"/.vscode-insiders/extensions/anthropic.claude-code-*/webview/index.js \
-    "$HOME"/.vscode-server/extensions/anthropic.claude-code-*/webview/index.js \
-    "$HOME"/.vscode-server-insiders/extensions/anthropic.claude-code-*/webview/index.js; do
-    _cc_reconcile_index_js "$f"
-    _cc_reconcile_index_css "${f%/index.js}/index.css"
+    "$HOME"/.vscode/extensions/anthropic.claude-code-*/webview \
+    "$HOME"/.vscode-insiders/extensions/anthropic.claude-code-*/webview \
+    "$HOME"/.vscode-server/extensions/anthropic.claude-code-*/webview \
+    "$HOME"/.vscode-server-insiders/extensions/anthropic.claude-code-*/webview; do
+    if [ -d "$f" ] && [ "$f" != "$extdir/webview" ]; then printf '%s\n' "$f"; fi
   done
 }
 
-# Best-effort: invoking under `|| true` suspends `set -e` for the whole pass, so
-# nothing here can block the launch (matches the previous safety model).
-_cc_reconcile || true
+_cc_reconcile() {  # $1 = seed path (may be empty)
+  [ "$CC_RECONCILE" != "0" ] || return 0   # emergency bypass: touch nothing
+  local d
+  while IFS= read -r d; do
+    [ -n "$d" ] && _cc_reconcile_dir "$d"
+  done <<EOF
+$(_cc_webview_dirs "${1:-}")
+EOF
+}
+
+# --- Status ------------------------------------------------------------------------
+
+_cc_status_context_icon() {  # $1 = index.js
+  local f="$1"
+  if [ ! -f "$f" ]; then echo "no index.js"; return 0; fi
+  if grep -q '/\*ccwa-context-icon:native:' "$f" 2>/dev/null; then
+    echo "patched (force: the native threshold is overridden; the icon always shows)"; return 0
+  fi
+  if grep -q '/\*ccwa-context-icon' "$f" 2>/dev/null; then
+    echo "patched (legacy hard-coded guard; the icon always shows)"; return 0
+  fi
+  case "$(_cc_ctx_classify "$f")" in
+    native) echo "native: claudeCode.contextUsageThreshold controls it (0 = always show); no patch needed" ;;
+    legacy) echo "legacy hard-coded threshold; not patched yet (auto patches it on the next launch)" ;;
+    both) echo "native setting plus a legacy guard; auto leaves it alone" ;;
+    native-unverified) echo "native setting present, but the indicator code is not a recognized shape; not patched" ;;
+    unknown) echo "indicator present, guard not recognized; not patched (the launcher needs an update)" ;;
+    absent) echo "no context indicator in this build" ;;
+    *) echo "ambiguous (several matches); not patched" ;;
+  esac
+}
+
+_cc_status_md_copy() {  # $1 = webview dir
+  local d="$1" js=no css=no mode=old
+  _cc_md_copy_has "$d/index.js" && js=yes
+  _cc_md_copy_has "$d/index.css" && css=yes
+  if grep -qF 'var ASSISTANT_MODE = "always";' "$d/index.js" 2>/dev/null; then mode=always
+  elif grep -qF 'var ASSISTANT_MODE = "auto";' "$d/index.js" 2>/dev/null; then mode=auto
+  fi
+  if [ "$js" = yes ] && [ "$css" = yes ]; then
+    case "$mode" in
+      always) echo "applied; assistant replies always get our control" ;;
+      auto) echo "applied; assistant replies defer to the native copy button when present" ;;
+      *) echo "applied (an older version of the block; the next launch or --reconcile updates it)" ;;
+    esac
+  elif [ "$js" = no ] && [ "$css" = no ]; then echo "not applied"
+  else echo "partially applied (index.js=$js, index.css=$css); the next launch reconciles it"
+  fi
+}
+
+_cc_status_setting_string() {  # $1 = file  $2 = key
+  [ -f "$1" ] && [ -r "$1" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "$2" 'if type == "object" and has($k) then (.[$k] | if type == "string" then . else tojson end) else empty end' "$1" 2>/dev/null || true
+  else
+    grep -o -E "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$1" 2>/dev/null | tail -n 1 | sed 's/.*:[[:space:]]*"\(.*\)"$/\1/' || true
+  fi
+}
+
+_cc_status() {
+  local d stt pw any=no
+  printf 'claudemax %s (%s)\n' "$CCWA_VERSION" "$self"
+  printf 'toggles: CC_WORKAROUNDS=%s CC_RECONCILE=%s CC_THINKING_DISPLAY=%s CC_PATCH_CONTEXT_ICON=%s CC_PATCH_MD_COPY=%s CC_MD_COPY_ASSISTANT=%s\n' \
+    "$CC_WORKAROUNDS" "$CC_RECONCILE" "$DISPLAY_VALUE" "$CTX_MODE" "$CC_PATCH_MD_COPY" "$MD_ASSISTANT"
+  stt="$(_cc_show_thinking_summaries user,project,local)"
+  printf 'showThinkingSummaries (effective in %s): %s\n' "$PWD" "${stt:-unset}"
+  pw="$(_cc_status_setting_string "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" processWrapper)"
+  printf 'CLI processWrapper (user settings): %s\n' "${pw:-not set}"
+  printf 'CLAUDE_CODE_PROCESS_WRAPPER (this environment): %s\n' "${CLAUDE_CODE_PROCESS_WRAPPER:-not set}"
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    any=yes
+    printf '\n%s\n' "${d%/webview}"
+    printf '  context icon: %s\n' "$(_cc_status_context_icon "$d/index.js")"
+    printf '  markdown copy: %s\n' "$(_cc_status_md_copy "$d")"
+  done <<EOF
+$(_cc_webview_dirs "${CLAUDE_CODE_EXECPATH:-}")
+EOF
+  if [ "$any" = no ]; then printf '\nNo Claude Code extension found under %s.\n' "$HOME"; fi
+  return 0
+}
+
+# --- Run -----------------------------------------------------------------------------
+
+case "$CCWA_MODE" in
+  status)
+    _cc_status
+    exit 0
+    ;;
+  reconcile)
+    # For a SessionStart hook: stdout would become model context, so print nothing
+    # there. Inside a session, CLAUDE_CODE_EXECPATH names the running binary, which
+    # points at the extension that owns this session.
+    _cc_reconcile "${CLAUDE_CODE_EXECPATH:-}" > /dev/null || true
+    exit 0
+    ;;
+esac
+
+_cc_atis_optout || true
+
+if [ "$transparent" = false ] \
+   || { [ "$CCWA_MODE" = launcher ] && [ "$CC_LAUNCHER_RECONCILE" != "0" ]; }; then
+  # Invoking under `|| true` suspends `set -e` for the whole pass, so nothing here
+  # can block the launch.
+  # Walk up from the binary the wrapper was handed (the extension's bundled
+  # binary), even when CLAUDE_REAL_BIN overrides what actually runs.
+  _cc_reconcile "${wrapper_bin:-$REAL_CLAUDE}" || true
+fi
 
 # The `${args[@]+...}` form guards the empty-array case under `set -u`,
 # including older Bash versions such as the default Bash on older macOS systems.
